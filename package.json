@@ -1,7 +1,7 @@
 {
-  "name": "signal-backup-tool",
+  "name": "signal-backup-merger",
   "version": "1.0.0",
-  "description": "Merge and deduplicate Signal local backups using Effect v4",
+  "description": "Merge and deduplicate Signal local backups",
   "keywords": [
     "backup",
     "cli",
@@ -9,10 +9,10 @@
     "merge",
     "signal"
   ],
-  "license": "ISC",
-  "author": "",
+  "license": "MIT",
+  "author": "EFLKumo",
   "bin": {
-    "signal-backup-tool": "./dist/bin.js"
+    "signal-backup-merger": "./dist/bin.js"
   },
   "files": [
     "dist",

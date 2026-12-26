@@ -100,7 +100,7 @@ export interface LocalBackupStoreService {
 }
 
 export class LocalBackupStore extends Context.Service<LocalBackupStore, LocalBackupStoreService>()(
-  "signal-backup-tool/services/LocalBackupStore",
+  "signal-backup-merger/services/LocalBackupStore",
 ) {}
 
 export const LocalBackupStoreLive: Layer.Layer<

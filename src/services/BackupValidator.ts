@@ -61,7 +61,7 @@ export interface BackupValidatorService {
 }
 
 export class BackupValidator extends Context.Service<BackupValidator, BackupValidatorService>()(
-  "signal-backup-tool/services/BackupValidator",
+  "signal-backup-merger/services/BackupValidator",
 ) {}
 
 export const BackupValidatorLive: Layer.Layer<

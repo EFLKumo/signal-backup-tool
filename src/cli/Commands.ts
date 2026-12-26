@@ -138,7 +138,7 @@ const withVerboseLogging = <A, E, R>(
 ): Effect.Effect<A, E, R> =>
   Effect.provideService(effect, References.MinimumLogLevel, verbose ? "Info" : "Warn");
 
-export const rootCommand = Command.make("signal-backup-tool").pipe(
+export const rootCommand = Command.make("signal-backup-merger").pipe(
   Command.withSharedFlags({
     verbose: Flag.Boolean("verbose").pipe(
       Flag.withDescription("Enable verbose diagnostic logging"),
@@ -260,12 +260,12 @@ const mergeCommand = Command.make(
   Command.withExamples([
     {
       command:
-        "signal-backup-tool merge ./BackupA ./BackupB -o ./MergedSignalBackups -f ./recovery_key.txt",
+        "signal-backup-merger merge ./BackupA ./BackupB -o ./MergedSignalBackups -f ./recovery_key.txt",
       description: "Merge two Signal backups sharing the same recovery key",
     },
     {
       command:
-        "signal-backup-tool merge ./BackupA ./BackupB -o ./Merged -f ./keyA.txt -f ./keyB.txt --primary 1",
+        "signal-backup-merger merge ./BackupA ./BackupB -o ./Merged -f ./keyA.txt -f ./keyB.txt --primary 1",
       description: "Merge two backups with distinct recovery keys, using BackupB as primary",
     },
   ]),

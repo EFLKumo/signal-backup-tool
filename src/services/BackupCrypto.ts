@@ -61,7 +61,7 @@ export interface BackupCryptoService {
 }
 
 export class BackupCrypto extends Context.Service<BackupCrypto, BackupCryptoService>()(
-  "signal-backup-tool/services/BackupCrypto",
+  "signal-backup-merger/services/BackupCrypto",
 ) {}
 
 const makeCtrIv = (iv12: Uint8Array): Uint8Array<ArrayBuffer> => {

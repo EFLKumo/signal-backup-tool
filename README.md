@@ -1,4 +1,4 @@
-# signal-backup-tool
+# signal-backup-merger
 
 A TypeScript CLI and library to merge, deduplicate, inspect, and validate **Signal Local Backups** so chat histories scattered across multiple devices can be combined into a single backup importable by Signal clients.
 
@@ -14,29 +14,28 @@ A TypeScript CLI and library to merge, deduplicate, inspect, and validate **Sign
   - **Deleted vs. Content Policy**: Configurable `--deleted-conflict`.
   - **Key Rotation Support**: Supports a single shared recovery key or distinct per-input recovery keys.
 
-## Build & Usage
+## Usage
 
 ```bash
-pnpm install
-pnpm run build
+pnpm dlx signal-backup-merger
 ```
 
 ### Merge multiple backups
 
 ```bash
 # Shared recovery key (supports Signal's formatted recovery_key.txt with spaces, '#' and '=')
-node dist/bin.js merge ./BackupDeviceA ./BackupDeviceB \
+pnpx signal-backup-merger merge ./BackupDeviceA ./BackupDeviceB \
   -o ./MergedSignalBackups \
   -f ./recovery_key.txt
 
 # Distinct recovery keys per input backup, explicitly choosing primary backup (0-based)
-node dist/bin.js merge ./BackupOld ./BackupNew \
+pnpx signal-backup-merger merge ./BackupOld ./BackupNew \
   -o ./MergedSignalBackups \
   -f ./old_key.txt -f ./new_key.txt \
   --primary 1
 
 # Dry-run merge + libsignal OnlineBackupValidator check without writing files
-node dist/bin.js merge ./BackupA ./BackupB \
+pnpx signal-backup-merger merge ./BackupA ./BackupB \
   -o ./MergedSignalBackups \
   -f ./recovery_key.txt \
   --dry-run
@@ -45,14 +44,14 @@ node dist/bin.js merge ./BackupA ./BackupB \
 ### Inspect a backup
 
 ```bash
-node dist/bin.js inspect ./SignalBackups -f ./recovery_key.txt
-node dist/bin.js inspect ./SignalBackups -f ./recovery_key.txt --json
+pnpx signal-backup-merger inspect ./SignalBackups -f ./recovery_key.txt
+pnpx signal-backup-merger inspect ./SignalBackups -f ./recovery_key.txt --json
 ```
 
 ### Validate a backup with `libsignal`
 
 ```bash
-node dist/bin.js validate ./MergedSignalBackups -f ./recovery_key.txt
+pnpx signal-backup-merger validate ./MergedSignalBackups -f ./recovery_key.txt
 ```
 
 ## Importing into Signal

@@ -47,7 +47,7 @@ export interface BackupMergerService {
 }
 
 export class BackupMerger extends Context.Service<BackupMerger, BackupMergerService>()(
-  "signal-backup-tool/services/BackupMerger",
+  "signal-backup-merger/services/BackupMerger",
 ) {}
 
 export const BackupMergerLive: Layer.Layer<
