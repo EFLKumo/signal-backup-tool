@@ -4,6 +4,7 @@
   "categories": {
     "correctness": "error"
   },
+  "ignorePatterns": ["src/proto/gen/**", "dist/**"],
   "rules": {},
   "env": {
     "builtin": true

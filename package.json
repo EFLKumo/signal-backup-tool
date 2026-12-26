@@ -1,26 +1,48 @@
 {
   "name": "signal-backup-tool",
   "version": "1.0.0",
-  "description": "",
-  "keywords": [],
+  "description": "Merge and deduplicate Signal local backups using Effect v4",
+  "keywords": [
+    "backup",
+    "cli",
+    "effect",
+    "merge",
+    "signal"
+  ],
   "license": "ISC",
   "author": "",
-  "main": "index.js",
+  "bin": {
+    "signal-backup-tool": "dist/bin.js"
+  },
+  "type": "module",
+  "main": "dist/index.js",
   "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "proto:gen": "buf generate protos",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
     "prepare": "effect-tsgo patch --typescript --oxlint"
   },
+  "dependencies": {
+    "@bufbuild/protobuf": "2.17.0",
+    "@effect/platform-node": "4.2.2",
+    "@signalapp/libsignal-client": "0.110.0",
+    "effect": "^4.2.2"
+  },
   "devDependencies": {
+    "@bufbuild/buf": "1.76.0",
+    "@bufbuild/protoc-gen-es": "2.17.0",
     "@effect/tsgo": "0.80.0",
+    "@effect/vitest": "4.2.2",
+    "@types/node": "^26.6.12",
     "oxfmt": "^0.84.0",
     "oxlint": "1.99.0",
     "oxlint-tsgolint": "7.1.2000",
-    "typescript": "^7.1.2"
-  },
-  "dependencies": {
-    "effect": "^4.2.2"
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }
