@@ -9,9 +9,10 @@
     "lib": ["esnext"],
     "types": ["node"],
 
-    "sourceMap": true,
-    "declaration": true,
-    "declarationMap": true,
+    "sourceMap": false,
+    "declaration": false,
+    "declarationMap": false,
+    "noEmit": true,
 
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
