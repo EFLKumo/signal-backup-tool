@@ -113,22 +113,22 @@ export const mergeBackupSources = Effect.fn("MergeEngine.mergeBackupSources")(fu
   const unifiedRecipients = unifyRecipients(orderedSources);
 
   // 3. Unify Chats (with pinnedOrder normalization & color remapping)
-  const unifiedChats = unifyChats(
+  const unifiedChats = unifyChats({
     orderedSources,
-    unifiedRecipients.recipientIdMapBySource,
-    unifiedColors.colorIdMapBySource,
-  );
+    recipientIdMapBySource: unifiedRecipients.recipientIdMapBySource,
+    colorIdMapBySource: unifiedColors.colorIdMapBySource,
+  });
 
   // 4. Merge auxiliary frames (AccountData, Stickers, AdHocCalls, NotificationProfiles, ChatFolders)
-  const aux = mergeAuxiliaryFrames(
+  const aux = mergeAuxiliaryFrames({
     orderedSources,
-    unifiedColors.customChatColors,
-    unifiedColors.colorIdMapBySource,
-    unifiedRecipients.recipientIdMapBySource,
-    unifiedRecipients.validRecipientIds,
-    unifiedRecipients.selfRecipientId,
+    customChatColors: unifiedColors.customChatColors,
+    colorIdMapBySource: unifiedColors.colorIdMapBySource,
+    recipientIdMapBySource: unifiedRecipients.recipientIdMapBySource,
+    validRecipientIds: unifiedRecipients.validRecipientIds,
+    selfRecipientId: unifiedRecipients.selfRecipientId,
     mediaSourceByName,
-  );
+  });
 
   if (aux.accountData === undefined) {
     return yield* BackupMergeError.make({
@@ -138,14 +138,14 @@ export const mergeBackupSources = Effect.fn("MergeEngine.mergeBackupSources")(fu
 
   // 5. Merge and deduplicate ChatItems
   const deletedPolicy = options.deletedConflictPolicy ?? "newest-wins";
-  const mergedItems = mergeChatItems(
+  const mergedItems = mergeChatItems({
     orderedSources,
-    unifiedRecipients.recipientIdMapBySource,
-    unifiedChats.chatIdMapBySource,
-    unifiedRecipients.validRecipientIds,
+    recipientIdMapBySource: unifiedRecipients.recipientIdMapBySource,
+    chatIdMapBySource: unifiedChats.chatIdMapBySource,
+    validRecipientIds: unifiedRecipients.validRecipientIds,
     mediaSourceByName,
-    deletedPolicy,
-  );
+    deletedConflictPolicy: deletedPolicy,
+  });
 
   // 6. Assemble BackupInfo
   let maxBackupTimeMs = primarySource.info.backupTimeMs;
@@ -220,7 +220,7 @@ export const mergeBackupSources = Effect.fn("MergeEngine.mergeBackupSources")(fu
   }
 
   const referencedMediaNames = collectReferencedLocalMediaNames(frames);
-  const outputStats = computeBackupStats(frames, mediaSourceByName);
+  const outputStats = computeBackupStats({ frames, availableMediaFiles: mediaSourceByName });
 
   return {
     primarySource,

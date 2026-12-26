@@ -95,7 +95,7 @@ export interface LocalBackupStoreService {
     input: WriteLocalBackupInput,
   ) => Effect.Effect<
     WriteLocalBackupResult,
-    BackupIoError | BackupCryptoError | BackupValidationError
+    BackupIoError | BackupCryptoError | BackupFramingError | BackupValidationError
   >;
 }
 
@@ -364,7 +364,7 @@ export const LocalBackupStoreLive: Layer.Layer<
       input: WriteLocalBackupInput,
     ): Effect.fn.Return<
       WriteLocalBackupResult,
-      BackupIoError | BackupCryptoError | BackupValidationError
+      BackupIoError | BackupCryptoError | BackupFramingError | BackupValidationError
     > {
       const outputBaseDir = path.resolve(input.outputBaseDir);
       const nowMs = yield* Clock.currentTimeMillis;

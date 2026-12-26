@@ -1,4 +1,5 @@
 import { clone, create } from "@bufbuild/protobuf";
+import { Array as EffectArray } from "effect";
 
 import type { BackupSource } from "../domain/BackupTypes.js";
 import type { Chat, ChatStyle } from "../proto/gen/Backups_pb.js";
@@ -11,10 +12,12 @@ export interface UnifiedChatsResult {
   readonly totalInputChats: number;
 }
 
-export const remapChatStyle = (
-  style: ChatStyle | undefined,
-  colorIdMap: ReadonlyMap<bigint, bigint> | undefined,
-): void => {
+export interface RemapChatStyleInput {
+  readonly style: ChatStyle | undefined;
+  readonly colorIdMap: ReadonlyMap<bigint, bigint> | undefined;
+}
+
+export const remapChatStyle = ({ colorIdMap, style }: RemapChatStyleInput): void => {
   if (style === undefined) {
     return;
   }
@@ -31,11 +34,17 @@ export const remapChatStyle = (
   }
 };
 
-export const unifyChats = (
-  orderedSources: ReadonlyArray<BackupSource>,
-  recipientIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>,
-  colorIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>,
-): UnifiedChatsResult => {
+export interface UnifyChatsInput {
+  readonly orderedSources: ReadonlyArray<BackupSource>;
+  readonly recipientIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>;
+  readonly colorIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>;
+}
+
+export const unifyChats = ({
+  colorIdMapBySource,
+  orderedSources,
+  recipientIdMapBySource,
+}: UnifyChatsInput): UnifiedChatsResult => {
   const chatIdMapBySource = new Map<number, Map<bigint, bigint>>();
   for (const source of orderedSources) {
     chatIdMapBySource.set(source.index, new Map<bigint, bigint>());
@@ -77,7 +86,7 @@ export const unifyChats = (
       if (existing === undefined) {
         const cloned = clone(ChatSchema, rawChat);
         cloned.recipientId = unifiedRecipientId;
-        remapChatStyle(cloned.style, colorMap);
+        remapChatStyle({ style: cloned.style, colorIdMap: colorMap });
         byRecipient.set(unifiedRecipientId, {
           unifiedRecipientId,
           priority,
@@ -91,7 +100,7 @@ export const unifyChats = (
         // Fill in unset optional fields from lower-priority backups
         if (existing.chat.style === undefined && rawChat.style !== undefined) {
           const clonedIncoming = clone(ChatSchema, rawChat);
-          remapChatStyle(clonedIncoming.style, colorMap);
+          remapChatStyle({ style: clonedIncoming.style, colorIdMap: colorMap });
           existing.chat.style = clonedIncoming.style;
         }
         if (
@@ -133,19 +142,20 @@ export const unifyChats = (
   }
 
   // Normalize pinnedOrder across all chats so every pinned chat has a unique ascending order >= 1
-  const pinnedRecords = Array.from(byRecipient.values())
-    .filter((rec) => rec.originalPinnedOrder !== undefined && rec.originalPinnedOrder > 0)
-    .sort((a, b) => {
-      if (a.pinnedPriority !== b.pinnedPriority) {
-        return a.pinnedPriority - b.pinnedPriority;
-      }
-      const orderA = a.originalPinnedOrder ?? Number.MAX_SAFE_INTEGER;
-      const orderB = b.originalPinnedOrder ?? Number.MAX_SAFE_INTEGER;
-      if (orderA !== orderB) {
-        return orderA - orderB;
-      }
-      return a.unifiedRecipientId < b.unifiedRecipientId ? -1 : 1;
-    });
+  const pinnedRecords = EffectArray.filter(
+    Array.from(byRecipient.values()),
+    (rec) => rec.originalPinnedOrder !== undefined && rec.originalPinnedOrder > 0,
+  ).sort((a, b) => {
+    if (a.pinnedPriority !== b.pinnedPriority) {
+      return a.pinnedPriority - b.pinnedPriority;
+    }
+    const orderA = a.originalPinnedOrder ?? Number.MAX_SAFE_INTEGER;
+    const orderB = b.originalPinnedOrder ?? Number.MAX_SAFE_INTEGER;
+    if (orderA !== orderB) {
+      return orderA - orderB;
+    }
+    return a.unifiedRecipientId < b.unifiedRecipientId ? -1 : 1;
+  });
 
   for (const rec of byRecipient.values()) {
     rec.chat.pinnedOrder = undefined;

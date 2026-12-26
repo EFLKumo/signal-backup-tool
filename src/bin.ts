@@ -16,6 +16,10 @@ const AppLayer = BackupMergerLive.pipe(
   Layer.provideMerge(NodeServices.layer),
 );
 
-const program = cliCommand.pipe(Command.run({ version: "1.0.0" }), Effect.provide(AppLayer));
+const program = cliCommand.pipe(
+  Command.run({ version: "1.0.0" }),
+  // @effect-diagnostics-next-line strictEffectProvide:off
+  Effect.provide(AppLayer),
+);
 
 NodeRuntime.runMain(program);

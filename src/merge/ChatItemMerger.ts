@@ -175,11 +175,17 @@ const hasLocalMediaOnDisk = (
   return mediaName !== undefined && mediaSourceByName.has(mediaName);
 };
 
-export const enrichFilePointer = (
-  target: FilePointer,
-  source: FilePointer,
-  mediaSourceByName: ReadonlyMap<string, string>,
-): boolean => {
+export interface EnrichFilePointerInput {
+  readonly target: FilePointer;
+  readonly source: FilePointer;
+  readonly mediaSourceByName: ReadonlyMap<string, string>;
+}
+
+export const enrichFilePointer = ({
+  mediaSourceByName,
+  source,
+  target,
+}: EnrichFilePointerInput): boolean => {
   let enriched = false;
 
   const targetHasDisk = hasLocalMediaOnDisk(target, mediaSourceByName);
@@ -317,7 +323,7 @@ const enrichStandardMessage = (
         att.wasDownloaded = true;
       }
       if (att.pointer !== undefined && match.pointer !== undefined) {
-        if (enrichFilePointer(att.pointer, match.pointer, mediaSourceByName)) {
+        if (enrichFilePointer({ target: att.pointer, source: match.pointer, mediaSourceByName })) {
           enriched += 1;
         }
       } else if (att.pointer === undefined && match.pointer !== undefined) {
@@ -328,7 +334,9 @@ const enrichStandardMessage = (
   }
 
   if (target.longText !== undefined && source.longText !== undefined) {
-    if (enrichFilePointer(target.longText, source.longText, mediaSourceByName)) {
+    if (
+      enrichFilePointer({ target: target.longText, source: source.longText, mediaSourceByName })
+    ) {
       enriched += 1;
     }
   } else if (target.longText === undefined && source.longText !== undefined) {
@@ -340,7 +348,7 @@ const enrichStandardMessage = (
     const lp = target.linkPreview[i];
     const slp = source.linkPreview[i];
     if (lp?.image !== undefined && slp?.image !== undefined) {
-      if (enrichFilePointer(lp.image, slp.image, mediaSourceByName)) {
+      if (enrichFilePointer({ target: lp.image, source: slp.image, mediaSourceByName })) {
         enriched += 1;
       }
     }
@@ -351,7 +359,13 @@ const enrichStandardMessage = (
       const qa = target.quote.attachments[i];
       const sqa = source.quote.attachments[i];
       if (qa?.thumbnail?.pointer !== undefined && sqa?.thumbnail?.pointer !== undefined) {
-        if (enrichFilePointer(qa.thumbnail.pointer, sqa.thumbnail.pointer, mediaSourceByName)) {
+        if (
+          enrichFilePointer({
+            target: qa.thumbnail.pointer,
+            source: sqa.thumbnail.pointer,
+            mediaSourceByName,
+          })
+        ) {
           enriched += 1;
         }
       }
@@ -441,11 +455,11 @@ const mergeSingleVersionContent = (
         if (
           target.item.value.contact?.avatar !== undefined &&
           source.item.value.contact?.avatar !== undefined &&
-          enrichFilePointer(
-            target.item.value.contact.avatar,
-            source.item.value.contact.avatar,
+          enrichFilePointer({
+            target: target.item.value.contact.avatar,
+            source: source.item.value.contact.avatar,
             mediaSourceByName,
-          )
+          })
         ) {
           enriched += 1;
         }
@@ -461,11 +475,11 @@ const mergeSingleVersionContent = (
         if (
           target.item.value.sticker?.data !== undefined &&
           source.item.value.sticker?.data !== undefined &&
-          enrichFilePointer(
-            target.item.value.sticker.data,
-            source.item.value.sticker.data,
+          enrichFilePointer({
+            target: target.item.value.sticker.data,
+            source: source.item.value.sticker.data,
             mediaSourceByName,
-          )
+          })
         ) {
           enriched += 1;
         }
@@ -481,11 +495,11 @@ const mergeSingleVersionContent = (
         if (
           target.item.value.attachment?.pointer !== undefined &&
           source.item.value.attachment?.pointer !== undefined &&
-          enrichFilePointer(
-            target.item.value.attachment.pointer,
-            source.item.value.attachment.pointer,
+          enrichFilePointer({
+            target: target.item.value.attachment.pointer,
+            source: source.item.value.attachment.pointer,
             mediaSourceByName,
-          )
+          })
         ) {
           enriched += 1;
         }
@@ -503,11 +517,11 @@ const mergeSingleVersionContent = (
           source.item.value.reply.case === "textReply" &&
           target.item.value.reply.value.longText !== undefined &&
           source.item.value.reply.value.longText !== undefined &&
-          enrichFilePointer(
-            target.item.value.reply.value.longText,
-            source.item.value.reply.value.longText,
+          enrichFilePointer({
+            target: target.item.value.reply.value.longText,
+            source: source.item.value.reply.value.longText,
             mediaSourceByName,
-          )
+          })
         ) {
           enriched += 1;
         }
@@ -724,14 +738,23 @@ const effectiveRenderTimestamp = (item: ChatItem): bigint => {
   }
 };
 
-export const mergeChatItems = (
-  orderedSources: ReadonlyArray<BackupSource>,
-  recipientIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>,
-  chatIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>,
-  validRecipientIds: ReadonlySet<bigint>,
-  mediaSourceByName: ReadonlyMap<string, string>,
-  deletedConflictPolicy: DeletedConflictPolicy,
-): MergedChatItemsResult => {
+export interface MergeChatItemsInput {
+  readonly orderedSources: ReadonlyArray<BackupSource>;
+  readonly recipientIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>;
+  readonly chatIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>;
+  readonly validRecipientIds: ReadonlySet<bigint>;
+  readonly mediaSourceByName: ReadonlyMap<string, string>;
+  readonly deletedConflictPolicy: DeletedConflictPolicy;
+}
+
+export const mergeChatItems = ({
+  chatIdMapBySource,
+  deletedConflictPolicy,
+  mediaSourceByName,
+  orderedSources,
+  recipientIdMapBySource,
+  validRecipientIds,
+}: MergeChatItemsInput): MergedChatItemsResult => {
   interface MergedRecord {
     item: ChatItem;
     readonly firstPriority: number;
@@ -773,7 +796,7 @@ export const mergeChatItems = (
       }
       totalInputChatItems += 1;
 
-      const remapped = remapChatItem(frame.item.value, ctx);
+      const remapped = remapChatItem({ raw: frame.item.value, ctx });
       if (remapped === undefined) {
         droppedOrphanCount += 1;
         continue;

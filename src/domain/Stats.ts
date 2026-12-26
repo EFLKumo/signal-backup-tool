@@ -1,11 +1,12 @@
+import type { Frame } from "../proto/gen/Backups_pb.js";
 import type { BackupStats } from "./BackupTypes.js";
 import { collectReferencedLocalMediaNames } from "./FilePointers.js";
-import type { Frame } from "../proto/gen/Backups_pb.js";
 
-export const computeBackupStats = (
-  frames: ReadonlyArray<Frame>,
-  availableMediaFiles: ReadonlyMap<string, string>,
-): BackupStats => {
+export const computeBackupStats = (input: {
+  readonly frames: ReadonlyArray<Frame>;
+  readonly availableMediaFiles: ReadonlyMap<string, string>;
+}): BackupStats => {
+  const { availableMediaFiles, frames } = input;
   let recipients = 0;
   let contacts = 0;
   let groups = 0;

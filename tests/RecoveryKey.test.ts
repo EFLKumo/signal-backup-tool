@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { AccountEntropyPool } from "@signalapp/libsignal-client/dist/AccountKeys.js";
-import { Effect, Exit, Redacted } from "effect";
+import { Effect, Exit, pipe, Redacted, String as EffectString } from "effect";
 
 import {
   formatRecoveryKeyForDisplay,
@@ -19,11 +19,11 @@ describe("RecoveryKey", () => {
 
   it.effect("normalizes Signal 2026 display format with spaces, '#', and '='", () =>
     Effect.gen(function* () {
-      const aep = "o0" + AccountEntropyPool.generate().slice(2);
+      const aep = `o0${EffectString.slice(2)(AccountEntropyPool.generate())}`;
       const parsed = yield* parseRecoveryKey(aep);
       const displayed = formatRecoveryKeyForDisplay(parsed, { convertAmbiguousChars: true });
-      assert.isTrue(displayed.startsWith("#="));
-      assert.isTrue(displayed.includes(" "));
+      assert.isTrue(EffectString.startsWith("#=")(displayed));
+      assert.isTrue(EffectString.includes(" ")(displayed));
 
       const reparsed = yield* parseRecoveryKey(`  ${displayed}\n`);
       assert.strictEqual(Redacted.value(reparsed), aep);
@@ -33,7 +33,11 @@ describe("RecoveryKey", () => {
   it.effect("handles hyphen-separated and uppercase keys", () =>
     Effect.gen(function* () {
       const aep = AccountEntropyPool.generate();
-      const hyphenated = aep.toUpperCase().replace(/.{4}(?=.)/g, "$&-");
+      const hyphenated = pipe(
+        aep,
+        EffectString.toUpperCase,
+        EffectString.replace(/.{4}(?=.)/g, "$&-"),
+      );
       assert.strictEqual(normalizeRecoveryKeyString(hyphenated), aep);
       const parsed = yield* parseRecoveryKey(hyphenated);
       assert.strictEqual(Redacted.value(parsed), aep);
@@ -49,7 +53,7 @@ describe("RecoveryKey", () => {
 
   it.effect("rejects 64-character strings with illegal symbols", () =>
     Effect.gen(function* () {
-      const bad = "!".repeat(64);
+      const bad = EffectString.repeat(64)("!");
       const exit = yield* Effect.exit(parseRecoveryKey(bad));
       assert.isTrue(Exit.isFailure(exit));
     }),

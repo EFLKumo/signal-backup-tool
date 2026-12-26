@@ -27,7 +27,7 @@ export const getLocalMediaNameFromFilePointer = (
   if (!isNonEmptyBytes(plaintextHash) || !isNonEmptyBytes(localKey)) {
     return undefined;
   }
-  return computeLocalBackupMediaName(plaintextHash, localKey);
+  return computeLocalBackupMediaName({ plaintextHash, localKey });
 };
 
 const visitChatStyle = (
@@ -42,18 +42,18 @@ const visitChatStyle = (
   }
 };
 
-export const visitAccountFilePointers = (
+const visitAccountFilePointers = (
   account: AccountData,
   visit: (pointer: FilePointer) => void,
 ): void => {
   visitChatStyle(account.accountSettings?.defaultChatStyle, visit);
 };
 
-export const visitChatFilePointers = (chat: Chat, visit: (pointer: FilePointer) => void): void => {
+const visitChatFilePointers = (chat: Chat, visit: (pointer: FilePointer) => void): void => {
   visitChatStyle(chat.style, visit);
 };
 
-export const visitChatItemFilePointers = (
+const visitChatItemFilePointers = (
   chatItem: ChatItem,
   visit: (pointer: FilePointer) => void,
 ): void => {
@@ -119,19 +119,19 @@ export const visitChatItemFilePointers = (
   }
 };
 
-export const visitFrameFilePointers = (
-  frame: Frame,
-  visit: (pointer: FilePointer) => void,
-): void => {
-  switch (frame.item.case) {
+export const visitFrameFilePointers = (input: {
+  readonly frame: Frame;
+  readonly visit: (pointer: FilePointer) => void;
+}): void => {
+  switch (input.frame.item.case) {
     case "account":
-      visitAccountFilePointers(frame.item.value, visit);
+      visitAccountFilePointers(input.frame.item.value, input.visit);
       break;
     case "chat":
-      visitChatFilePointers(frame.item.value, visit);
+      visitChatFilePointers(input.frame.item.value, input.visit);
       break;
     case "chatItem":
-      visitChatItemFilePointers(frame.item.value, visit);
+      visitChatItemFilePointers(input.frame.item.value, input.visit);
       break;
     default:
       break;
@@ -141,11 +141,14 @@ export const visitFrameFilePointers = (
 export const collectReferencedLocalMediaNames = (frames: ReadonlyArray<Frame>): Set<string> => {
   const names = new Set<string>();
   for (const frame of frames) {
-    visitFrameFilePointers(frame, (pointer) => {
-      const mediaName = getLocalMediaNameFromFilePointer(pointer);
-      if (mediaName !== undefined) {
-        names.add(mediaName);
-      }
+    visitFrameFilePointers({
+      frame,
+      visit: (pointer) => {
+        const mediaName = getLocalMediaNameFromFilePointer(pointer);
+        if (mediaName !== undefined) {
+          names.add(mediaName);
+        }
+      },
     });
   }
   return names;

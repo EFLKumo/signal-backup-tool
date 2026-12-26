@@ -17,11 +17,11 @@ const colorFingerprint = (color: ChatStyle_CustomChatColor): string => {
     case "gradient": {
       const g = color.color.value;
       const colors = EffectArray.join(
-        g.colors.map((c) => `${c}`),
+        EffectArray.map(g.colors, (c) => `${c}`),
         ",",
       );
       const positions = EffectArray.join(
-        g.positions.map((p) => `${p}`),
+        EffectArray.map(g.positions, (p) => `${p}`),
         ",",
       );
       return `gradient:${g.angle}:${colors}:${positions}`;

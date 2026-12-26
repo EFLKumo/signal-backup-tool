@@ -1,34 +1,22 @@
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { AccountEntropyPool } from "@signalapp/libsignal-client/dist/AccountKeys.js";
 import { MessageBackupKey } from "@signalapp/libsignal-client/dist/MessageBackup.js";
-import { Context, Effect, Layer, Redacted } from "effect";
-import { Buffer } from "node:buffer";
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHmac,
-  randomBytes,
-  timingSafeEqual,
-} from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { stat } from "node:fs/promises";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { createGunzip } from "node:zlib";
+import { Context, Effect, FileSystem, Layer, Redacted } from "effect";
+import { Cipher, Mac, SecureRandom } from "effect/crypto";
 
 import { LOCAL_BACKUP_METADATA_VERSION } from "../domain/BackupTypes.js";
-import { toArrayBufferBytes } from "../domain/Bytes.js";
+import { bytesEqual, concatBytes, toArrayBufferBytes } from "../domain/Bytes.js";
 import type { RecoveryKey } from "../domain/RecoveryKey.js";
 import { BackupCryptoError, BackupFramingError } from "../errors.js";
 import type { BackupInfo, Frame } from "../proto/gen/Backups_pb.js";
 import { BackupInfoSchema, FrameSchema } from "../proto/gen/Backups_pb.js";
 import { Metadata_EncryptedBackupIdSchema, MetadataSchema } from "../proto/gen/LocalBackup_pb.js";
-import { createPaddedGzipIterable, DelimitedFrameParser } from "./Framing.js";
+import { DelimitedFrameParser, encodePaddedGzip, gunzipBytes } from "./Framing.js";
 
 const METADATA_IV_LENGTH = 12;
 const MAIN_IV_LENGTH = 16;
 const HMAC_LENGTH = 32;
-const FORWARD_SECRECY_MAGIC = Buffer.from([0x53, 0x42, 0x41, 0x43, 0x4b, 0x55, 0x50, 0x01]);
+const FORWARD_SECRECY_MAGIC = new Uint8Array([0x53, 0x42, 0x41, 0x43, 0x4b, 0x55, 0x50, 0x01]);
 
 export interface DecodedMainBackup {
   readonly info: BackupInfo;
@@ -69,7 +57,7 @@ export interface BackupCryptoService {
     backupId: Uint8Array<ArrayBuffer>,
     info: BackupInfo,
     frames: ReadonlyArray<Frame>,
-  ) => Effect.Effect<number, BackupCryptoError>;
+  ) => Effect.Effect<number, BackupCryptoError | BackupFramingError>;
 }
 
 export class BackupCrypto extends Context.Service<BackupCrypto, BackupCryptoService>()(
@@ -82,72 +70,111 @@ const makeCtrIv = (iv12: Uint8Array): Uint8Array<ArrayBuffer> => {
   return out;
 };
 
-const deriveMessageBackupKeySync = (
-  recoveryKey: Redacted.Redacted<RecoveryKey>,
-  backupId: Uint8Array<ArrayBuffer>,
-): MessageBackupKey => {
-  const backupKey = AccountEntropyPool.deriveBackupKey(Redacted.value(recoveryKey));
-  return new MessageBackupKey({ backupKey, backupId });
-};
+const mapCryptoError =
+  (operation: string) =>
+  (cause: unknown): BackupCryptoError =>
+    BackupCryptoError.make({
+      operation,
+      message: cause instanceof Error ? cause.message : String(cause),
+      cause,
+    });
 
-const makeCryptoService = (): BackupCryptoService => {
-  const decryptMetadata = Effect.fn("BackupCrypto.decryptMetadata")(function* (
-    recoveryKey: Redacted.Redacted<RecoveryKey>,
-    metadataBytes: Uint8Array,
-  ): Effect.fn.Return<DecodedLocalMetadata, BackupCryptoError> {
-    return yield* Effect.try({
-      try: () => {
-        const metadata = fromBinary(MetadataSchema, metadataBytes);
-        if (metadata.version !== LOCAL_BACKUP_METADATA_VERSION) {
-          throw new Error(
-            `Unsupported local backup metadata version: ${metadata.version} (expected ${LOCAL_BACKUP_METADATA_VERSION})`,
-          );
-        }
-        const encrypted = metadata.backupId;
-        if (encrypted === undefined) {
-          throw new Error("Local backup metadata is missing encrypted backupId");
-        }
-        if (encrypted.iv.byteLength !== METADATA_IV_LENGTH) {
-          throw new Error(
-            `Invalid metadata backupId IV length: ${encrypted.iv.byteLength} (expected ${METADATA_IV_LENGTH})`,
-          );
-        }
-        if (encrypted.encryptedId.byteLength === 0) {
-          throw new Error("Local backup metadata has empty encryptedId");
-        }
+const WebCryptoDepsLayer = Layer.mergeAll(Cipher.layerWebCrypto, Mac.layerWebCrypto).pipe(
+  Layer.provideMerge(SecureRandom.layerWebCrypto),
+);
 
-        const backupKey = AccountEntropyPool.deriveBackupKey(Redacted.value(recoveryKey));
-        const metadataKey = backupKey.deriveLocalBackupMetadataKey();
-        const decipher = createDecipheriv("aes-256-ctr", metadataKey, makeCtrIv(encrypted.iv));
-        const plain = Buffer.concat([decipher.update(encrypted.encryptedId), decipher.final()]);
+export const BackupCryptoLive: Layer.Layer<BackupCrypto, never, FileSystem.FileSystem> =
+  Layer.effect(
+    BackupCrypto,
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cipher = yield* Cipher.Cipher;
+      const mac = yield* Mac.Mac;
+      const secureRandom = yield* SecureRandom.SecureRandom;
+
+      const deriveMessageBackupKey = Effect.fn("BackupCrypto.deriveMessageBackupKey")(function* (
+        recoveryKey: Redacted.Redacted<RecoveryKey>,
+        backupId: Uint8Array<ArrayBuffer>,
+      ): Effect.fn.Return<MessageBackupKey, BackupCryptoError> {
+        return yield* Effect.try({
+          try: () => {
+            const backupKey = AccountEntropyPool.deriveBackupKey(Redacted.value(recoveryKey));
+            return new MessageBackupKey({ backupKey, backupId });
+          },
+          catch: mapCryptoError("deriveMessageBackupKey"),
+        });
+      });
+
+      const decryptMetadata = Effect.fn("BackupCrypto.decryptMetadata")(function* (
+        recoveryKey: Redacted.Redacted<RecoveryKey>,
+        metadataBytes: Uint8Array,
+      ): Effect.fn.Return<DecodedLocalMetadata, BackupCryptoError> {
+        const parsed = yield* Effect.try({
+          try: () => {
+            const metadata = fromBinary(MetadataSchema, metadataBytes);
+            if (metadata.version !== LOCAL_BACKUP_METADATA_VERSION) {
+              throw new Error(
+                `Unsupported local backup metadata version: ${metadata.version} (expected ${LOCAL_BACKUP_METADATA_VERSION})`,
+              );
+            }
+            const encrypted = metadata.backupId;
+            if (encrypted === undefined) {
+              throw new Error("Local backup metadata is missing encrypted backupId");
+            }
+            if (encrypted.iv.byteLength !== METADATA_IV_LENGTH) {
+              throw new Error(
+                `Invalid metadata backupId IV length: ${encrypted.iv.byteLength} (expected ${METADATA_IV_LENGTH})`,
+              );
+            }
+            if (encrypted.encryptedId.byteLength === 0) {
+              throw new Error("Local backup metadata has empty encryptedId");
+            }
+            const backupKey = AccountEntropyPool.deriveBackupKey(Redacted.value(recoveryKey));
+            const metadataKeyBytes = backupKey.deriveLocalBackupMetadataKey();
+            return {
+              version: metadata.version,
+              iv: encrypted.iv,
+              encryptedId: encrypted.encryptedId,
+              metadataKeyBytes,
+            };
+          },
+          catch: mapCryptoError("decryptMetadata"),
+        });
+
+        const ctrKey = yield* Cipher.key(Cipher.aes256Ctr, parsed.metadataKeyBytes).pipe(
+          Effect.mapError(mapCryptoError("decryptMetadata")),
+        );
+        const plain = yield* cipher
+          .decrypt(ctrKey, parsed.encryptedId, { iv: makeCtrIv(parsed.iv) })
+          .pipe(Effect.mapError(mapCryptoError("decryptMetadata")));
 
         return {
-          version: metadata.version,
+          version: parsed.version,
           backupId: toArrayBufferBytes(plain),
         };
-      },
-      catch: (cause) =>
-        BackupCryptoError.make({
-          operation: "decryptMetadata",
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
-    });
-  });
+      });
 
-  const encryptMetadata = Effect.fn("BackupCrypto.encryptMetadata")(function* (
-    recoveryKey: Redacted.Redacted<RecoveryKey>,
-    backupId: Uint8Array<ArrayBuffer>,
-  ): Effect.fn.Return<Uint8Array<ArrayBuffer>, BackupCryptoError> {
-    return yield* Effect.try({
-      try: () => {
-        const backupKey = AccountEntropyPool.deriveBackupKey(Redacted.value(recoveryKey));
-        const metadataKey = backupKey.deriveLocalBackupMetadataKey();
-        const iv = toArrayBufferBytes(randomBytes(METADATA_IV_LENGTH));
-        const cipher = createCipheriv("aes-256-ctr", metadataKey, makeCtrIv(iv));
-        const encryptedId = toArrayBufferBytes(
-          Buffer.concat([cipher.update(backupId), cipher.final()]),
+      const encryptMetadata = Effect.fn("BackupCrypto.encryptMetadata")(function* (
+        recoveryKey: Redacted.Redacted<RecoveryKey>,
+        backupId: Uint8Array<ArrayBuffer>,
+      ): Effect.fn.Return<Uint8Array<ArrayBuffer>, BackupCryptoError> {
+        const metadataKeyBytes = yield* Effect.try({
+          try: () =>
+            AccountEntropyPool.deriveBackupKey(
+              Redacted.value(recoveryKey),
+            ).deriveLocalBackupMetadataKey(),
+          catch: mapCryptoError("encryptMetadata"),
+        });
+
+        const rawIv = yield* secureRandom.randomBytes(METADATA_IV_LENGTH);
+        const iv = toArrayBufferBytes(rawIv);
+        const ctrKey = yield* Cipher.key(Cipher.aes256Ctr, metadataKeyBytes).pipe(
+          Effect.mapError(mapCryptoError("encryptMetadata")),
         );
+        const encryptedRaw = yield* cipher
+          .encrypt(ctrKey, backupId, { iv: makeCtrIv(iv) })
+          .pipe(Effect.mapError(mapCryptoError("encryptMetadata")));
+        const encryptedId = toArrayBufferBytes(encryptedRaw);
 
         const message = create(MetadataSchema, {
           version: LOCAL_BACKUP_METADATA_VERSION,
@@ -157,248 +184,136 @@ const makeCryptoService = (): BackupCryptoService => {
           }),
         });
         return toArrayBufferBytes(toBinary(MetadataSchema, message));
-      },
-      catch: (cause) =>
-        BackupCryptoError.make({
-          operation: "encryptMetadata",
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
-    });
-  });
-
-  const deriveMessageBackupKey = Effect.fn("BackupCrypto.deriveMessageBackupKey")(function* (
-    recoveryKey: Redacted.Redacted<RecoveryKey>,
-    backupId: Uint8Array<ArrayBuffer>,
-  ): Effect.fn.Return<MessageBackupKey, BackupCryptoError> {
-    return yield* Effect.try({
-      try: () => deriveMessageBackupKeySync(recoveryKey, backupId),
-      catch: (cause) =>
-        BackupCryptoError.make({
-          operation: "deriveMessageBackupKey",
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
-    });
-  });
-
-  const decryptMainBackupFile = Effect.fn("BackupCrypto.decryptMainBackupFile")(function* (
-    filePath: string,
-    recoveryKey: Redacted.Redacted<RecoveryKey>,
-    backupId: Uint8Array<ArrayBuffer>,
-  ): Effect.fn.Return<DecodedMainBackup, BackupCryptoError | BackupFramingError> {
-    const messageKey = yield* deriveMessageBackupKey(recoveryKey, backupId);
-    const { aesKey, hmacKey } = messageKey;
-
-    const fileSize = yield* Effect.tryPromise({
-      try: async () => {
-        const info = await stat(filePath);
-        return info.size;
-      },
-      catch: (cause) =>
-        BackupCryptoError.make({
-          operation: "statMainBackup",
-          message: `Failed to stat backup file ${filePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
-          cause,
-        }),
-    });
-
-    if (fileSize < MAIN_IV_LENGTH + HMAC_LENGTH + 16) {
-      return yield* BackupCryptoError.make({
-        operation: "decryptMainBackupFile",
-        message: `Backup file is too small (${fileSize} bytes) to contain IV, ciphertext, and HMAC`,
       });
-    }
 
-    // Pass 1: Verify HMAC-SHA256 over [0 .. fileSize - 32) against trailing 32 bytes.
-    // Also detect unsupported forward-secrecy cloud prefix early.
-    yield* Effect.tryPromise({
-      try: async () => {
-        const hmac = createHmac("sha256", hmacKey);
+      const decryptMainBackupFile = Effect.fn("BackupCrypto.decryptMainBackupFile")(function* (
+        filePath: string,
+        recoveryKey: Redacted.Redacted<RecoveryKey>,
+        backupId: Uint8Array<ArrayBuffer>,
+      ): Effect.fn.Return<DecodedMainBackup, BackupCryptoError | BackupFramingError> {
+        const messageKey = yield* deriveMessageBackupKey(recoveryKey, backupId);
+        const fileBytes = yield* fs
+          .readFile(filePath)
+          .pipe(Effect.mapError(mapCryptoError("readMainBackup")));
+
+        const fileSize = fileBytes.byteLength;
+        if (fileSize < MAIN_IV_LENGTH + HMAC_LENGTH + 16) {
+          return yield* BackupCryptoError.make({
+            operation: "decryptMainBackupFile",
+            message: `Backup file is too small (${fileSize} bytes) to contain IV, ciphertext, and HMAC`,
+          });
+        }
+
+        if (
+          bytesEqual(fileBytes.subarray(0, FORWARD_SECRECY_MAGIC.byteLength), FORWARD_SECRECY_MAGIC)
+        ) {
+          return yield* BackupCryptoError.make({
+            operation: "verifyMac",
+            message:
+              "Backup file has a cloud forward-secrecy prefix (SBACKUP\\x01); local backups do not use forward secrecy tokens",
+          });
+        }
+
         const payloadEnd = fileSize - HMAC_LENGTH;
+        const authenticatedPayload = fileBytes.subarray(0, payloadEnd);
+        const theirMac = fileBytes.subarray(payloadEnd);
 
-        const payloadStream = createReadStream(filePath, {
-          start: 0,
-          end: payloadEnd - 1,
-        });
-        let checkedMagic = false;
-        for await (const rawChunk of payloadStream) {
-          const chunk = rawChunk as Buffer;
-          if (!checkedMagic && chunk.byteLength >= FORWARD_SECRECY_MAGIC.byteLength) {
-            checkedMagic = true;
-            if (chunk.subarray(0, FORWARD_SECRECY_MAGIC.byteLength).equals(FORWARD_SECRECY_MAGIC)) {
-              throw new Error(
-                "Backup file has a cloud forward-secrecy prefix (SBACKUP\\x01); local backups do not use forward secrecy tokens",
-              );
-            }
-          }
-          hmac.update(chunk);
-        }
-
-        const expectedMacParts: Array<Buffer> = [];
-        for await (const rawChunk of createReadStream(filePath, {
-          start: payloadEnd,
-          end: fileSize - 1,
-        })) {
-          expectedMacParts.push(rawChunk as Buffer);
-        }
-        const theirMac = Buffer.concat(expectedMacParts);
-        const ourMac = hmac.digest();
-
-        if (theirMac.byteLength !== HMAC_LENGTH || !timingSafeEqual(ourMac, theirMac)) {
-          throw new Error(
-            "HMAC verification failed — recovery key may be incorrect or backup file is corrupted",
-          );
-        }
-      },
-      catch: (cause) =>
-        BackupCryptoError.make({
-          operation: "verifyMac",
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
-    });
-
-    // Pass 2: Read IV, decrypt AES-256-CBC, gunzip, and parse varint-delimited frames.
-    const decoded = yield* Effect.tryPromise({
-      try: async () => {
-        const ivParts: Array<Buffer> = [];
-        for await (const rawChunk of createReadStream(filePath, {
-          start: 0,
-          end: MAIN_IV_LENGTH - 1,
-        })) {
-          ivParts.push(rawChunk as Buffer);
-        }
-        const iv = Buffer.concat(ivParts);
-        if (iv.byteLength !== MAIN_IV_LENGTH) {
-          throw new Error("Failed to read 16-byte IV from backup file");
-        }
-
-        const ciphertextEnd = fileSize - HMAC_LENGTH - 1;
-        const decipher = createDecipheriv("aes-256-cbc", aesKey, iv);
-        const gunzip = createGunzip();
-        const parser = new DelimitedFrameParser();
-
-        let info: BackupInfo | undefined;
-        const frames: Array<Frame> = [];
-
-        const parseSink = new Transform({
-          transform(chunk: Buffer, _encoding, callback) {
-            try {
-              parser.push(chunk, (frameBytes) => {
-                if (info === undefined) {
-                  info = fromBinary(BackupInfoSchema, frameBytes);
-                } else {
-                  frames.push(fromBinary(FrameSchema, frameBytes));
-                }
-              });
-              callback();
-            } catch (error) {
-              callback(error instanceof Error ? error : new Error(String(error)));
-            }
-          },
-          flush(callback) {
-            try {
-              parser.finish();
-              callback();
-            } catch (error) {
-              callback(error instanceof Error ? error : new Error(String(error)));
-            }
-          },
-        });
-
-        // Consume parseSink so backpressure flows smoothly
-        parseSink.resume();
-
-        await pipeline(
-          createReadStream(filePath, {
-            start: MAIN_IV_LENGTH,
-            end: ciphertextEnd,
-          }),
-          decipher,
-          gunzip,
-          parseSink,
+        const hmacKey = yield* Mac.key(Mac.hmacSha256, messageKey.hmacKey).pipe(
+          Effect.mapError(mapCryptoError("verifyMac")),
         );
+        const isValidMac = yield* mac
+          .verify(hmacKey, theirMac, authenticatedPayload)
+          .pipe(Effect.mapError(mapCryptoError("verifyMac")));
 
-        if (info === undefined) {
-          throw new Error("Backup stream contained no BackupInfo header");
+        if (!isValidMac) {
+          return yield* BackupCryptoError.make({
+            operation: "verifyMac",
+            message:
+              "HMAC verification failed — recovery key may be incorrect or backup file is corrupted",
+          });
         }
 
-        return { info, frames, fileBytes: fileSize };
-      },
-      catch: (cause) =>
-        BackupFramingError.make({
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
-    });
+        const iv = authenticatedPayload.subarray(0, MAIN_IV_LENGTH);
+        const ciphertext = authenticatedPayload.subarray(MAIN_IV_LENGTH);
 
-    return decoded;
-  });
+        const aesKey = yield* Cipher.key(Cipher.aes256Cbc, messageKey.aesKey).pipe(
+          Effect.mapError(mapCryptoError("decryptMainBackupFile")),
+        );
+        const compressed = yield* cipher
+          .decrypt(aesKey, ciphertext, { iv })
+          .pipe(Effect.mapError(mapCryptoError("decryptMainBackupFile")));
 
-  const encryptMainBackupFile = Effect.fn("BackupCrypto.encryptMainBackupFile")(function* (
-    filePath: string,
-    recoveryKey: Redacted.Redacted<RecoveryKey>,
-    backupId: Uint8Array<ArrayBuffer>,
-    info: BackupInfo,
-    frames: ReadonlyArray<Frame>,
-  ): Effect.fn.Return<number, BackupCryptoError> {
-    const messageKey = yield* deriveMessageBackupKey(recoveryKey, backupId);
-    const { aesKey, hmacKey } = messageKey;
+        const uncompressed = yield* gunzipBytes(compressed);
 
-    return yield* Effect.tryPromise({
-      try: async () => {
-        const iv = randomBytes(MAIN_IV_LENGTH);
-        const cipher = createCipheriv("aes-256-cbc", aesKey, iv);
-        const hmac = createHmac("sha256", hmacKey);
+        return yield* Effect.try({
+          try: () => {
+            const parser = new DelimitedFrameParser();
+            let info: BackupInfo | undefined;
+            const frames: Array<Frame> = [];
 
-        let totalBytes = 0;
+            parser.push(uncompressed, (frameBytes) => {
+              if (info === undefined) {
+                info = fromBinary(BackupInfoSchema, frameBytes);
+              } else {
+                frames.push(fromBinary(FrameSchema, frameBytes));
+              }
+            });
+            parser.finish();
 
-        const prependIvAndMac = new Transform({
-          construct(callback) {
-            hmac.update(iv);
-            totalBytes += iv.byteLength;
-            this.push(iv);
-            callback();
+            if (info === undefined) {
+              throw new Error("Backup stream contained no BackupInfo header");
+            }
+
+            return { info, frames, fileBytes: fileSize };
           },
-          transform(chunk: Buffer, _encoding, callback) {
-            hmac.update(chunk);
-            totalBytes += chunk.byteLength;
-            callback(null, chunk);
-          },
-          flush(callback) {
-            const mac = hmac.digest();
-            totalBytes += mac.byteLength;
-            callback(null, mac);
-          },
+          catch: (cause) =>
+            BackupFramingError.make({
+              message: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            }),
         });
+      });
 
-        const paddedSource = Readable.from(createPaddedGzipIterable(info, frames));
-        const sink = createWriteStream(filePath);
+      const encryptMainBackupFile = Effect.fn("BackupCrypto.encryptMainBackupFile")(function* (
+        filePath: string,
+        recoveryKey: Redacted.Redacted<RecoveryKey>,
+        backupId: Uint8Array<ArrayBuffer>,
+        info: BackupInfo,
+        frames: ReadonlyArray<Frame>,
+      ): Effect.fn.Return<number, BackupCryptoError | BackupFramingError> {
+        const messageKey = yield* deriveMessageBackupKey(recoveryKey, backupId);
+        const gzipped = yield* encodePaddedGzip({ info, frames });
 
-        await pipeline(paddedSource, cipher, prependIvAndMac, sink);
+        const iv = yield* secureRandom.randomBytes(MAIN_IV_LENGTH);
+        const aesKey = yield* Cipher.key(Cipher.aes256Cbc, messageKey.aesKey).pipe(
+          Effect.mapError(mapCryptoError("encryptMainBackupFile")),
+        );
+        const ciphertext = yield* cipher
+          .encrypt(aesKey, gzipped, { iv })
+          .pipe(Effect.mapError(mapCryptoError("encryptMainBackupFile")));
 
-        return totalBytes;
-      },
-      catch: (cause) =>
-        BackupCryptoError.make({
-          operation: "encryptMainBackupFile",
-          message: cause instanceof Error ? cause.message : String(cause),
-          cause,
-        }),
-    });
-  });
+        const authenticatedPayload = concatBytes([iv, ciphertext]);
+        const hmacKey = yield* Mac.key(Mac.hmacSha256, messageKey.hmacKey).pipe(
+          Effect.mapError(mapCryptoError("encryptMainBackupFile")),
+        );
+        const tag = yield* mac
+          .sign(hmacKey, authenticatedPayload)
+          .pipe(Effect.mapError(mapCryptoError("encryptMainBackupFile")));
 
-  return BackupCrypto.of({
-    decryptMetadata,
-    encryptMetadata,
-    deriveMessageBackupKey,
-    decryptMainBackupFile,
-    encryptMainBackupFile,
-  });
-};
+        const finalBytes = concatBytes([authenticatedPayload, tag]);
+        yield* fs
+          .writeFile(filePath, finalBytes)
+          .pipe(Effect.mapError(mapCryptoError("writeMainBackupFile")));
 
-export const BackupCryptoLive: Layer.Layer<BackupCrypto> = Layer.succeed(
-  BackupCrypto,
-  makeCryptoService(),
-);
+        return finalBytes.byteLength;
+      });
+
+      return BackupCrypto.of({
+        decryptMetadata,
+        encryptMetadata,
+        deriveMessageBackupKey,
+        decryptMainBackupFile,
+        encryptMainBackupFile,
+      });
+    }),
+  ).pipe(Layer.provide(WebCryptoDepsLayer));

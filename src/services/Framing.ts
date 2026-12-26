@@ -1,15 +1,16 @@
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { flushInterval, paddingSize } from "@signalapp/libsignal-client/dist/MessageBackup.js";
+import { Effect } from "effect";
 import { Buffer } from "node:buffer";
-import { createGzip } from "node:zlib";
+import { createGzip, gunzip } from "node:zlib";
 
-import { toArrayBufferBytes } from "../domain/Bytes.js";
+import { concatBytes, toArrayBufferBytes } from "../domain/Bytes.js";
+import { BackupFramingError } from "../errors.js";
 import type { BackupInfo, Frame } from "../proto/gen/Backups_pb.js";
 import { BackupInfoSchema, FrameSchema } from "../proto/gen/Backups_pb.js";
 import { FilesFrameSchema } from "../proto/gen/LocalBackup_pb.js";
 
 const MAX_FRAME_LENGTH = 64 * 1024 * 1024;
-const PADDING_CHUNK_SIZE = 64 * 1024;
 
 export const encodeVarint32 = (len: number): Uint8Array<ArrayBuffer> => {
   if (len < 0x80) {
@@ -169,153 +170,193 @@ const generateFlushOffsets = function* (
   }
 };
 
+export interface EncodePaddedGzipInput {
+  readonly info: BackupInfo;
+  readonly frames: ReadonlyArray<Frame>;
+}
+
 /**
- * Produces Signal's side-channel-resistant padded gzip stream for a backup:
+ * Produces Signal's side-channel-resistant padded gzip payload for a backup:
  * - DEFLATE flush after `BackupInfo`
  * - DEFLATE flush before & after `account` and `recipient` frames
  * - DEFLATE flush before the `chatItem` region and at `libsignal.flushInterval` offsets
  * - Zero-byte trailer of `libsignal.paddingSize(largestBlock, compressedLength)` bytes
  */
-export const createPaddedGzipIterable = async function* (
-  info: BackupInfo,
-  frames: ReadonlyArray<Frame>,
-): AsyncIterable<Uint8Array<ArrayBuffer>> {
-  let largestBlock = 0n;
-  let currentBlock = 0n;
+export const encodePaddedGzip = (
+  input: EncodePaddedGzipInput,
+): Effect.Effect<Uint8Array<ArrayBuffer>, BackupFramingError> =>
+  Effect.callback<Uint8Array<ArrayBuffer>, BackupFramingError>((resume) => {
+    let largestBlock = 0n;
+    let currentBlock = 0n;
 
-  const recordBlock = () => {
-    if (currentBlock > largestBlock) {
-      largestBlock = currentBlock;
+    const recordBlock = () => {
+      if (currentBlock > largestBlock) {
+        largestBlock = currentBlock;
+      }
+      currentBlock = 0n;
+    };
+
+    // Build discrete DEFLATE flush blocks up front so feeding `createGzip` respects
+    // backpressure cleanly without async functions or manual Promises.
+    const infoEncoded = encodeDelimited(toBinary(BackupInfoSchema, input.info));
+    const frameEncodings: Array<{
+      readonly frame: Frame;
+      readonly bytes: Uint8Array<ArrayBuffer>;
+    }> = [];
+    let estimatedTotal = BigInt(infoEncoded.byteLength);
+
+    for (const frame of input.frames) {
+      const encoded = encodeDelimited(toBinary(FrameSchema, frame));
+      estimatedTotal += BigInt(encoded.byteLength);
+      frameEncodings.push({ frame, bytes: encoded });
     }
-    currentBlock = 0n;
-  };
 
-  const infoEncoded = encodeDelimited(toBinary(BackupInfoSchema, info));
-  const frameEncodings: Array<{ readonly frame: Frame; readonly bytes: Uint8Array<ArrayBuffer> }> =
-    [];
-  let estimatedTotal = BigInt(infoEncoded.byteLength);
+    const flushOffsets = generateFlushOffsets(estimatedTotal);
+    let flushOffset = flushOffsets.next().value;
+    let chatItemsBytes = 0n;
 
-  for (const frame of frames) {
-    const encoded = encodeDelimited(toBinary(FrameSchema, frame));
-    estimatedTotal += BigInt(encoded.byteLength);
-    frameEncodings.push({ frame, bytes: encoded });
-  }
+    const blocks: Array<Buffer> = [];
+    let pending: Array<Uint8Array> = [infoEncoded];
 
-  const flushOffsets = generateFlushOffsets(estimatedTotal);
-  let flushOffset = flushOffsets.next().value;
-  let chatItemsBytes = 0n;
+    const commitBlock = () => {
+      blocks.push(pending.length > 0 ? Buffer.concat(pending) : Buffer.alloc(0));
+      pending = [];
+    };
 
-  const gzip = createGzip();
+    // Flush after BackupInfo header
+    commitBlock();
 
-  const writeAndWait = (data: Buffer): Promise<void> =>
-    new Promise((resolve, reject) => {
-      const onError = (err: Error) => {
-        gzip.off("drain", onDrain);
-        reject(err);
-      };
-      const onDrain = () => {
-        gzip.off("error", onError);
-        resolve();
-      };
-      const ok = gzip.write(data);
-      if (ok) {
-        resolve();
+    for (const { bytes, frame } of frameEncodings) {
+      const isAccountOrRecipient = frame.item.case === "account" || frame.item.case === "recipient";
+      const isChatItem = frame.item.case === "chatItem";
+      let flushBeforeAfter = isAccountOrRecipient;
+
+      if (chatItemsBytes === 0n && isChatItem) {
+        commitBlock();
+      } else if (chatItemsBytes !== 0n && !isChatItem) {
+        flushBeforeAfter = true;
+        recordBlock();
+      }
+
+      if (flushBeforeAfter) {
+        commitBlock();
+      }
+
+      if (!isChatItem) {
+        pending.push(bytes);
       } else {
-        gzip.once("error", onError);
-        gzip.once("drain", onDrain);
-      }
-    });
+        let remaining: Uint8Array = bytes;
+        while (remaining.byteLength > 0) {
+          const cutOffset = Number(flushOffset - chatItemsBytes);
+          const slice = remaining.subarray(0, cutOffset);
+          pending.push(slice);
+          chatItemsBytes += BigInt(slice.byteLength);
+          currentBlock += BigInt(slice.byteLength);
 
-  const feedGzip = async (): Promise<void> => {
-    try {
-      let pending: Array<Uint8Array> = [infoEncoded];
-
-      const flushPending = async () => {
-        if (pending.length > 0) {
-          const buf = Buffer.concat(pending);
-          pending = [];
-          await writeAndWait(buf);
-        }
-        gzip.flush();
-      };
-
-      // Flush after BackupInfo header
-      await flushPending();
-
-      for (const { bytes, frame } of frameEncodings) {
-        const isAccountOrRecipient =
-          frame.item.case === "account" || frame.item.case === "recipient";
-        const isChatItem = frame.item.case === "chatItem";
-        let flushBeforeAfter = isAccountOrRecipient;
-
-        if (chatItemsBytes === 0n && isChatItem) {
-          await flushPending();
-        } else if (chatItemsBytes !== 0n && !isChatItem) {
-          flushBeforeAfter = true;
-          recordBlock();
-        }
-
-        if (flushBeforeAfter) {
-          await flushPending();
-        }
-
-        if (!isChatItem) {
-          pending.push(bytes);
-        } else {
-          let remaining: Uint8Array = bytes;
-          while (remaining.byteLength > 0) {
-            const cutOffset = Number(flushOffset - chatItemsBytes);
-            const slice = remaining.subarray(0, cutOffset);
-            pending.push(slice);
-            chatItemsBytes += BigInt(slice.byteLength);
-            currentBlock += BigInt(slice.byteLength);
-
-            if (remaining.byteLength === slice.byteLength) {
-              break;
-            }
-
-            remaining = remaining.subarray(slice.byteLength);
-            flushOffset = flushOffsets.next().value;
-            recordBlock();
-            await flushPending();
+          if (remaining.byteLength === slice.byteLength) {
+            break;
           }
-        }
 
-        if (flushBeforeAfter) {
-          await flushPending();
+          remaining = remaining.subarray(slice.byteLength);
+          flushOffset = flushOffsets.next().value;
+          recordBlock();
+          commitBlock();
         }
       }
 
-      recordBlock();
-      if (pending.length > 0) {
-        gzip.end(Buffer.concat(pending));
+      if (flushBeforeAfter) {
+        commitBlock();
+      }
+    }
+
+    recordBlock();
+    const tail = pending.length > 0 ? Buffer.concat(pending) : Buffer.alloc(0);
+
+    const gzip = createGzip();
+    const compressedChunks: Array<Uint8Array> = [];
+    let compressedLength = 0n;
+    let blockIdx = 0;
+    let finished = false;
+
+    const fail = (cause: unknown) => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      resume(
+        Effect.fail(
+          BackupFramingError.make({
+            message: cause instanceof Error ? cause.message : String(cause),
+            cause,
+          }),
+        ),
+      );
+    };
+
+    const pump = () => {
+      while (blockIdx < blocks.length) {
+        const block = blocks[blockIdx];
+        blockIdx += 1;
+        if (block !== undefined && block.byteLength > 0) {
+          const ok = gzip.write(block);
+          gzip.flush();
+          if (!ok) {
+            gzip.once("drain", pump);
+            return;
+          }
+        } else {
+          gzip.flush();
+        }
+      }
+      if (tail.byteLength > 0) {
+        gzip.end(tail);
       } else {
         gzip.end();
       }
-    } catch (error) {
-      gzip.destroy(error instanceof Error ? error : new Error(String(error)));
-    }
-  };
+    };
 
-  const feedPromise = feedGzip();
+    gzip.on("data", (chunk: Uint8Array) => {
+      compressedChunks.push(chunk);
+      compressedLength += BigInt(chunk.byteLength);
+    });
 
-  let compressedLength = 0n;
-  for await (const chunk of gzip) {
-    const bytes = toArrayBufferBytes(chunk as Uint8Array);
-    compressedLength += BigInt(bytes.byteLength);
-    yield bytes;
-  }
+    gzip.on("error", fail);
 
-  await feedPromise;
+    gzip.on("end", () => {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      const padLen = Number(paddingSize(largestBlock, compressedLength));
+      const padding = new Uint8Array(padLen);
+      resume(Effect.succeed(concatBytes([...compressedChunks, padding])));
+    });
 
-  const padding = paddingSize(largestBlock, compressedLength);
-  const emptyChunk = new Uint8Array(new ArrayBuffer(PADDING_CHUNK_SIZE));
-  for (let written = 0n; written < padding; written += BigInt(PADDING_CHUNK_SIZE)) {
-    const remaining = padding - written;
-    if (remaining >= BigInt(PADDING_CHUNK_SIZE)) {
-      yield emptyChunk;
-    } else {
-      yield emptyChunk.subarray(0, Number(remaining));
-    }
-  }
-};
+    pump();
+
+    return Effect.sync(() => {
+      if (!finished) {
+        gzip.destroy();
+      }
+    });
+  });
+
+export const gunzipBytes = (
+  compressed: Uint8Array,
+): Effect.Effect<Uint8Array<ArrayBuffer>, BackupFramingError> =>
+  Effect.callback<Uint8Array<ArrayBuffer>, BackupFramingError>((resume) => {
+    gunzip(compressed, (error, result) => {
+      if (error !== null) {
+        resume(
+          Effect.fail(
+            BackupFramingError.make({
+              message: error.message,
+              cause: error,
+            }),
+          ),
+        );
+        return;
+      }
+      resume(Effect.succeed(toArrayBufferBytes(result)));
+    });
+  });

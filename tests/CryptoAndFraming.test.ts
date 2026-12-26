@@ -1,11 +1,19 @@
 import { create } from "@bufbuild/protobuf";
-import { assert, describe, it } from "@effect/vitest";
 import { NodeServices } from "@effect/platform-node";
+import { assert, describe, it, layer } from "@effect/vitest";
 import { AccountEntropyPool } from "@signalapp/libsignal-client/dist/AccountKeys.js";
-import { Effect, Exit, FileSystem, Layer, Path } from "effect";
-import { randomBytes } from "node:crypto";
+import {
+  Array as EffectArray,
+  Effect,
+  Exit,
+  FileSystem,
+  Layer,
+  Path,
+  String as EffectString,
+} from "effect";
+import { Digest, SecureRandom } from "effect/crypto";
 
-import { bytesEqual, toArrayBufferBytes } from "../src/domain/Bytes.js";
+import { bytesEqual, sha256, toArrayBufferBytes, toHex } from "../src/domain/Bytes.js";
 import { parseRecoveryKey } from "../src/domain/RecoveryKey.js";
 import {
   AccountData_AccountSettings_UnreadBadgeType,
@@ -32,10 +40,11 @@ import {
   encodeVarint32,
 } from "../src/services/Framing.js";
 
-const TestLayer = BackupValidatorLive.pipe(
-  Layer.provideMerge(BackupCryptoLive),
-  Layer.provideMerge(NodeServices.layer),
-);
+const TestLayer = Layer.mergeAll(
+  BackupValidatorLive,
+  Digest.layerWebCrypto,
+  SecureRandom.layerWebCrypto,
+).pipe(Layer.provideMerge(BackupCryptoLive), Layer.provideMerge(NodeServices.layer));
 
 describe("Framing & BackupCrypto", () => {
   it("round-trips varint32 delimited frames across single-byte chunk boundaries", () => {
@@ -46,7 +55,7 @@ describe("Framing & BackupCrypto", () => {
       new Uint8Array(20_000).fill(0xcd),
     ];
 
-    const streamBytes = Buffer.concat(payloads.map((p) => encodeDelimited(p)));
+    const streamBytes = Buffer.concat(EffectArray.map(payloads, (p) => encodeDelimited(p)));
     const parser = new DelimitedFrameParser();
     const decoded: Array<Uint8Array> = [];
 
@@ -71,104 +80,131 @@ describe("Framing & BackupCrypto", () => {
   });
 
   it("round-trips local backup files manifest", () => {
-    const names = ["a".repeat(64), "0123456789abcdef".repeat(4), "f".repeat(64)];
+    const names = [
+      EffectString.repeat(64)("a"),
+      EffectString.repeat(4)("0123456789abcdef"),
+      EffectString.repeat(64)("f"),
+    ];
     const encoded = encodeFilesManifest(names);
     const decoded = decodeFilesManifest(encoded);
     assert.deepStrictEqual(decoded, names);
   });
 
-  it.effect(
-    "round-trips metadata encryption and main backup encryption with libsignal validation",
-    () =>
+  layer(TestLayer)("with Effect crypto and storage services", (it) => {
+    it.effect("pure sha256 matches Effect WebCrypto Digest.sha256 across input sizes", () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const crypto = yield* BackupCrypto;
-        const validator = yield* BackupValidator;
+        const digest = yield* Digest.Digest;
+        const samples = [
+          new Uint8Array(0),
+          new TextEncoder().encode("abc"),
+          new Uint8Array(96).map((_, i) => i),
+          new Uint8Array(257).map((_, i) => (i * 31) & 0xff),
+        ];
+        for (const sample of samples) {
+          const expected = yield* digest.digestHex(Digest.sha256, sample);
+          assert.strictEqual(toHex(sha256(sample)), expected);
+        }
+      }),
+    );
 
-        const key = yield* parseRecoveryKey(AccountEntropyPool.generate());
-        const backupId = toArrayBufferBytes(randomBytes(16));
+    it.effect(
+      "round-trips metadata encryption and main backup encryption with libsignal validation",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const crypto = yield* BackupCrypto;
+          const validator = yield* BackupValidator;
+          const random = yield* SecureRandom.SecureRandom;
 
-        // Metadata round-trip
-        const metaBytes = yield* crypto.encryptMetadata(key, backupId);
-        const decodedMeta = yield* crypto.decryptMetadata(key, metaBytes);
-        assert.strictEqual(decodedMeta.version, 1);
-        assert.isTrue(bytesEqual(decodedMeta.backupId, backupId));
+          const key = yield* parseRecoveryKey(AccountEntropyPool.generate());
+          const backupIdRaw = yield* random.randomBytes(16);
+          const backupId = toArrayBufferBytes(backupIdRaw);
+          const mediaRootRaw = yield* random.randomBytes(32);
+          const profileKeyRaw = yield* random.randomBytes(32);
 
-        // Main backup round-trip + libsignal validation
-        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "signal-backup-crypto-" });
-        const mainPath = path.join(tmpDir, "main");
+          // Metadata round-trip
+          const metaBytes = yield* crypto.encryptMetadata(key, backupId);
+          const decodedMeta = yield* crypto.decryptMetadata(key, metaBytes);
+          assert.strictEqual(decodedMeta.version, 1);
+          assert.isTrue(bytesEqual(decodedMeta.backupId, backupId));
 
-        const info = create(BackupInfoSchema, {
-          version: 1n,
-          backupTimeMs: 1_750_000_000_000n,
-          mediaRootBackupKey: toArrayBufferBytes(randomBytes(32)),
-          currentAppVersion: "Desktop 8.39.3",
-          firstAppVersion: "Desktop 8.39.3",
-        });
+          // Main backup round-trip + libsignal validation
+          const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "signal-backup-crypto-" });
+          const mainPath = path.join(tmpDir, "main");
 
-        const frames = [
-          create(FrameSchema, {
-            item: {
-              case: "account",
-              value: create(AccountDataSchema, {
-                profileKey: toArrayBufferBytes(randomBytes(32)),
-                givenName: "Test",
-                accountSettings: create(AccountData_AccountSettingsSchema, {
-                  phoneNumberSharingMode: AccountData_PhoneNumberSharingMode.NOBODY,
-                  defaultSentMediaQuality: AccountData_SentMediaQuality.STANDARD,
-                  appTheme: AccountData_AppTheme.SYSTEM,
-                  callsUseLessDataSetting: AccountData_CallsUseLessDataSetting.NEVER,
-                  unreadBadgeType: AccountData_AccountSettings_UnreadBadgeType.UNREAD_MESSAGES,
-                  autoDownloadSettings: create(AccountData_AutoDownloadSettingsSchema, {
-                    images: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
-                    audio: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
-                    video: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
-                    documents: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
+          const info = create(BackupInfoSchema, {
+            version: 1n,
+            backupTimeMs: 1_750_000_000_000n,
+            mediaRootBackupKey: toArrayBufferBytes(mediaRootRaw),
+            currentAppVersion: "Desktop 8.39.3",
+            firstAppVersion: "Desktop 8.39.3",
+          });
+
+          const frames = [
+            create(FrameSchema, {
+              item: {
+                case: "account",
+                value: create(AccountDataSchema, {
+                  profileKey: toArrayBufferBytes(profileKeyRaw),
+                  givenName: "Test",
+                  accountSettings: create(AccountData_AccountSettingsSchema, {
+                    phoneNumberSharingMode: AccountData_PhoneNumberSharingMode.NOBODY,
+                    defaultSentMediaQuality: AccountData_SentMediaQuality.STANDARD,
+                    appTheme: AccountData_AppTheme.SYSTEM,
+                    callsUseLessDataSetting: AccountData_CallsUseLessDataSetting.NEVER,
+                    unreadBadgeType: AccountData_AccountSettings_UnreadBadgeType.UNREAD_MESSAGES,
+                    autoDownloadSettings: create(AccountData_AutoDownloadSettingsSchema, {
+                      images: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
+                      audio: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
+                      video: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
+                      documents: AccountData_AutoDownloadSettings_AutoDownloadOption.WIFI,
+                    }),
                   }),
                 }),
-              }),
-            },
-          }),
-          create(FrameSchema, {
-            item: {
-              case: "recipient",
-              value: create(RecipientSchema, {
-                id: 1n,
-                destination: { case: "self", value: create(SelfSchema, {}) },
-              }),
-            },
-          }),
-        ];
+              },
+            }),
+            create(FrameSchema, {
+              item: {
+                case: "recipient",
+                value: create(RecipientSchema, {
+                  id: 1n,
+                  destination: { case: "self", value: create(SelfSchema, {}) },
+                }),
+              },
+            }),
+          ];
 
-        const writtenBytes = yield* crypto.encryptMainBackupFile(
-          mainPath,
-          key,
-          backupId,
-          info,
-          frames,
-        );
-        assert.isAbove(writtenBytes, 64);
+          const writtenBytes = yield* crypto.encryptMainBackupFile(
+            mainPath,
+            key,
+            backupId,
+            info,
+            frames,
+          );
+          assert.isAbove(writtenBytes, 64);
 
-        // Official libsignal encrypted backup validation
-        const report = yield* validator.validateEncryptedFile(mainPath, key, backupId);
-        assert.isTrue(report.ok, report.errorMessage ?? "expected valid backup");
+          // Official libsignal encrypted backup validation
+          const report = yield* validator.validateEncryptedFile(mainPath, key, backupId);
+          assert.isTrue(report.ok, report.errorMessage ?? "expected valid backup");
 
-        // Decrypt and verify contents
-        const decoded = yield* crypto.decryptMainBackupFile(mainPath, key, backupId);
-        assert.strictEqual(decoded.info.backupTimeMs, info.backupTimeMs);
-        assert.strictEqual(decoded.frames.length, 2);
+          // Decrypt and verify contents
+          const decoded = yield* crypto.decryptMainBackupFile(mainPath, key, backupId);
+          assert.strictEqual(decoded.info.backupTimeMs, info.backupTimeMs);
+          assert.strictEqual(decoded.frames.length, 2);
 
-        // Tamper with 1 byte and verify HMAC check fails
-        const raw = new Uint8Array(yield* fs.readFile(mainPath));
-        raw[20] = (raw[20] ?? 0) ^ 0xff;
-        const tamperedPath = path.join(tmpDir, "main-tampered");
-        yield* fs.writeFile(tamperedPath, raw);
+          // Tamper with 1 byte and verify HMAC check fails
+          const originalBytes = yield* fs.readFile(mainPath);
+          const raw = new Uint8Array(originalBytes);
+          raw[20] = (raw[20] ?? 0) ^ 0xff;
+          const tamperedPath = path.join(tmpDir, "main-tampered");
+          yield* fs.writeFile(tamperedPath, raw);
 
-        const tamperedExit = yield* Effect.exit(
-          crypto.decryptMainBackupFile(tamperedPath, key, backupId),
-        );
-        assert.isTrue(Exit.isFailure(tamperedExit));
-      }).pipe(Effect.scoped, Effect.provide(TestLayer)),
-  );
+          const tamperedExit = yield* Effect.exit(
+            crypto.decryptMainBackupFile(tamperedPath, key, backupId),
+          );
+          assert.isTrue(Exit.isFailure(tamperedExit));
+        }).pipe(Effect.scoped),
+    );
+  });
 });

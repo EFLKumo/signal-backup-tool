@@ -33,12 +33,17 @@ const remapSendStatuses = (statuses: Array<SendStatus>, ctx: RemapContext): Arra
   return out;
 };
 
+export interface RemapChatItemInput {
+  readonly raw: ChatItem;
+  readonly ctx: RemapContext;
+}
+
 /**
  * Clones and remaps EVERY `chatId` and `recipientId` reference inside a
  * `ChatItem` (including recursively within `revisions`). Returns `undefined`
  * if the owning `chatId` or `authorId` could not be mapped.
  */
-export const remapChatItem = (raw: ChatItem, ctx: RemapContext): ChatItem | undefined => {
+export const remapChatItem = ({ ctx, raw }: RemapChatItemInput): ChatItem | undefined => {
   const mappedChatId = ctx.chatMap.get(raw.chatId);
   const mappedAuthorId = ctx.recipientMap.get(raw.authorId);
   if (
@@ -56,7 +61,7 @@ export const remapChatItem = (raw: ChatItem, ctx: RemapContext): ChatItem | unde
   // Remap revisions recursively
   const mappedRevisions: Array<ChatItem> = [];
   for (const rev of item.revisions) {
-    const mappedRev = remapChatItem(rev, ctx);
+    const mappedRev = remapChatItem({ raw: rev, ctx });
     if (mappedRev !== undefined) {
       mappedRev.revisions = [];
       mappedRev.pinDetails = undefined;

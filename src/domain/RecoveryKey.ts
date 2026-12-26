@@ -1,5 +1,5 @@
 import { AccountEntropyPool } from "@signalapp/libsignal-client/dist/AccountKeys.js";
-import { Brand, Effect, pipe, Redacted, String } from "effect";
+import { Brand, Effect, Function as Fn, pipe, Redacted, String } from "effect";
 
 import { InvalidRecoveryKeyError } from "../errors.js";
 
@@ -48,18 +48,28 @@ export const parseRecoveryKey = Effect.fn("RecoveryKey.parse")(function* (
   return Redacted.make(makeRecoveryKey(normalized));
 });
 
-export const formatRecoveryKeyForDisplay = (
-  key: Redacted.Redacted<RecoveryKey>,
-  options: { readonly convertAmbiguousChars?: boolean } = {},
-): string => {
-  const grouped = pipe(
-    key,
-    Redacted.value,
-    String.toUpperCase,
-    String.replace(/.{4}(?=.)/g, "$& "),
-  );
-  if (options.convertAmbiguousChars === true) {
-    return pipe(grouped, String.replace(/O/g, "#"), String.replace(/0/g, "="));
-  }
-  return grouped;
-};
+export interface FormatRecoveryKeyOptions {
+  readonly convertAmbiguousChars?: boolean;
+}
+
+export const formatRecoveryKeyForDisplay: {
+  (options?: FormatRecoveryKeyOptions): (key: Redacted.Redacted<RecoveryKey>) => string;
+  (key: Redacted.Redacted<RecoveryKey>, options?: FormatRecoveryKeyOptions): string;
+} = Fn.dual<
+  (options?: FormatRecoveryKeyOptions) => (key: Redacted.Redacted<RecoveryKey>) => string,
+  (key: Redacted.Redacted<RecoveryKey>, options?: FormatRecoveryKeyOptions) => string
+>(
+  (args) => Redacted.isRedacted(args[0]),
+  (key, options = {}) => {
+    const grouped = pipe(
+      key,
+      Redacted.value,
+      String.toUpperCase,
+      String.replace(/.{4}(?=.)/g, "$& "),
+    );
+    if (options.convertAmbiguousChars === true) {
+      return pipe(grouped, String.replace(/O/g, "#"), String.replace(/0/g, "="));
+    }
+    return grouped;
+  },
+);

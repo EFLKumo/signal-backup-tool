@@ -48,15 +48,25 @@ const findAccountData = (source: BackupSource): AccountData | undefined => {
   return undefined;
 };
 
-export const mergeAuxiliaryFrames = (
-  orderedSources: ReadonlyArray<BackupSource>,
-  customChatColors: ReadonlyArray<ChatStyle_CustomChatColor>,
-  colorIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>,
-  recipientIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>,
-  validRecipientIds: ReadonlySet<bigint>,
-  selfRecipientId: bigint | undefined,
-  mediaSourceByName: ReadonlyMap<string, string>,
-): MergedAuxFramesResult => {
+export interface MergeAuxiliaryFramesInput {
+  readonly orderedSources: ReadonlyArray<BackupSource>;
+  readonly customChatColors: ReadonlyArray<ChatStyle_CustomChatColor>;
+  readonly colorIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>;
+  readonly recipientIdMapBySource: ReadonlyMap<number, ReadonlyMap<bigint, bigint>>;
+  readonly validRecipientIds: ReadonlySet<bigint>;
+  readonly selfRecipientId: bigint | undefined;
+  readonly mediaSourceByName: ReadonlyMap<string, string>;
+}
+
+export const mergeAuxiliaryFrames = ({
+  colorIdMapBySource,
+  customChatColors,
+  mediaSourceByName,
+  orderedSources,
+  recipientIdMapBySource,
+  selfRecipientId,
+  validRecipientIds,
+}: MergeAuxiliaryFramesInput): MergedAuxFramesResult => {
   let mediaPointersEnriched = 0;
 
   // 1. AccountData (must be exactly one, starting from highest-priority source)
@@ -73,7 +83,7 @@ export const mergeAuxiliaryFrames = (
       if (accountData.accountSettings === undefined) {
         accountData.accountSettings = create(AccountData_AccountSettingsSchema, {});
       }
-      remapChatStyle(accountData.accountSettings.defaultChatStyle, colorMap);
+      remapChatStyle({ style: accountData.accountSettings.defaultChatStyle, colorIdMap: colorMap });
       accountData.accountSettings.customChatColors = [...customChatColors];
     } else {
       // Fill missing optional/empty account fields from lower-priority sources
@@ -137,11 +147,11 @@ export const mergeAuxiliaryFrames = (
         sourceStyle?.wallpaper.case === "wallpaperPhoto"
       ) {
         if (
-          enrichFilePointer(
-            targetStyle.wallpaper.value,
-            sourceStyle.wallpaper.value,
+          enrichFilePointer({
+            target: targetStyle.wallpaper.value,
+            source: sourceStyle.wallpaper.value,
             mediaSourceByName,
-          )
+          })
         ) {
           mediaPointersEnriched += 1;
         }

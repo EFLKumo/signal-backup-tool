@@ -70,7 +70,10 @@ export const BackupMergerLive: Layer.Layer<
         recoveryKey,
         source.backupId,
       );
-      const stats = computeBackupStats(source.frames, source.availableMediaFiles);
+      const stats = computeBackupStats({
+        frames: source.frames,
+        availableMediaFiles: source.availableMediaFiles,
+      });
 
       return {
         snapshotDir: source.snapshot.snapshotDir,

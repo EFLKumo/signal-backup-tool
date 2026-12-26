@@ -5,60 +5,39 @@ import {
   Purpose,
   validate,
 } from "@signalapp/libsignal-client/dist/MessageBackup.js";
-import { Array as EffectArray, Context, Effect, Layer } from "effect";
+import { Array as EffectArray, Context, Effect, FileSystem, Layer } from "effect";
 import type { Redacted } from "effect";
-import { Buffer } from "node:buffer";
-import { type FileHandle, open, stat } from "node:fs/promises";
 
+import { toArrayBufferBytes } from "../domain/Bytes.js";
 import type { RecoveryKey } from "../domain/RecoveryKey.js";
 import { BackupCryptoError, BackupValidationError } from "../errors.js";
 import type { BackupInfo, Frame } from "../proto/gen/Backups_pb.js";
 import { BackupInfoSchema, FrameSchema } from "../proto/gen/Backups_pb.js";
 import { BackupCrypto } from "./BackupCrypto.js";
 
-class LibSignalFileInputStream extends InputStream {
-  readonly #filePath: string;
-  #file: FileHandle | undefined;
+class LibSignalBytesInputStream extends InputStream {
+  readonly #bytes: Uint8Array<ArrayBuffer>;
   #position = 0;
-  #buffer = Buffer.alloc(64 * 1024);
-  #initPromise: Promise<FileHandle> | undefined;
 
-  constructor(filePath: string) {
+  constructor(bytes: Uint8Array<ArrayBuffer>) {
     super();
-    this.#filePath = filePath;
+    this.#bytes = bytes;
   }
 
-  public override async close(): Promise<void> {
-    if (this.#initPromise !== undefined) {
-      await this.#initPromise;
-    }
-    await this.#file?.close();
-    this.#file = undefined;
+  public override close(): Promise<void> {
+    return Promise.resolve();
   }
 
-  public async read(amount: number): Promise<Buffer<ArrayBuffer>> {
-    const file = await this.#ensureOpen();
-    if (this.#buffer.byteLength < amount) {
-      this.#buffer = Buffer.alloc(amount);
-    }
-    const { bytesRead } = await file.read(this.#buffer, 0, amount, this.#position);
-    this.#position += bytesRead;
-    return this.#buffer.subarray(0, bytesRead);
+  public read(amount: number): Promise<Uint8Array<ArrayBuffer>> {
+    const end = Math.min(this.#bytes.byteLength, this.#position + amount);
+    const slice = this.#bytes.subarray(this.#position, end);
+    this.#position = end;
+    return Promise.resolve(slice);
   }
 
-  public async skip(amount: number): Promise<void> {
-    this.#position += amount;
-  }
-
-  async #ensureOpen(): Promise<FileHandle> {
-    if (this.#file !== undefined) {
-      return this.#file;
-    }
-    if (this.#initPromise === undefined) {
-      this.#initPromise = open(this.#filePath, "r");
-    }
-    this.#file = await this.#initPromise;
-    return this.#file;
+  public skip(amount: number): Promise<void> {
+    this.#position = Math.min(this.#bytes.byteLength, this.#position + amount);
+    return Promise.resolve();
   }
 }
 
@@ -85,10 +64,15 @@ export class BackupValidator extends Context.Service<BackupValidator, BackupVali
   "signal-backup-tool/services/BackupValidator",
 ) {}
 
-export const BackupValidatorLive: Layer.Layer<BackupValidator, never, BackupCrypto> = Layer.effect(
+export const BackupValidatorLive: Layer.Layer<
+  BackupValidator,
+  never,
+  BackupCrypto | FileSystem.FileSystem
+> = Layer.effect(
   BackupValidator,
   Effect.gen(function* () {
     const crypto = yield* BackupCrypto;
+    const fs = yield* FileSystem.FileSystem;
 
     const validateEncryptedFile = Effect.fn("BackupValidator.validateEncryptedFile")(function* (
       filePath: string,
@@ -97,21 +81,22 @@ export const BackupValidatorLive: Layer.Layer<BackupValidator, never, BackupCryp
     ): Effect.fn.Return<BackupValidationReport, BackupCryptoError | BackupValidationError> {
       const messageKey = yield* crypto.deriveMessageBackupKey(recoveryKey, backupId);
 
-      const fileSize = yield* Effect.tryPromise({
-        try: async () => (await stat(filePath)).size,
-        catch: (cause) =>
+      const rawBytes = yield* fs.readFile(filePath).pipe(
+        Effect.mapError((cause) =>
           BackupValidationError.make({
-            message: `Failed to stat ${filePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
+            message: `Failed to read ${filePath} for validation: ${cause.message}`,
           }),
-      });
+        ),
+      );
+      const bytes = toArrayBufferBytes(rawBytes);
 
       const outcome = yield* Effect.tryPromise({
         try: () =>
           validate(
             messageKey,
             Purpose.RemoteBackup,
-            () => new LibSignalFileInputStream(filePath),
-            BigInt(fileSize),
+            () => new LibSignalBytesInputStream(bytes),
+            BigInt(bytes.byteLength),
           ),
         catch: (cause) =>
           BackupValidationError.make({
